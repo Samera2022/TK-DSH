@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { resolveAdapterOptions, registerDeepSeekProvider } from '@deepseek-ai/dsh-llm-deepseek'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -15,15 +16,39 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 export const name = 'ccr'
-export const inject = ['sessions', 'llm']
+export const inject = ['sessions', 'llm', 'tools']
 export const CCR_PROVIDER_ID = 'ccr'
 export const CCR_ROUTER_MANAGED_MODEL_ID = 'router-managed'
+
+const ccrToolParameters = {
+  model: { type: 'string', required: true, description: 'Exact CCR model id.' },
+  reason: { type: 'string', required: true, description: 'Why this task needs the requested model.' },
+} as const
+
+const ccrBudgetConfirmParameters = {
+  action: { type: 'string', required: true, description: 'One of continue, switch, or stop.' },
+  model: { type: 'string', required: true, description: 'Model whose budget was exceeded.' },
+  targetModel: { type: 'string', description: 'Replacement model when action is switch.' },
+  reason: { type: 'string', description: 'Why the task still needs the replacement model.' },
+} as const
+
+const ccrRoleParameters = {
+  taskDescription: { type: 'string', required: true, description: 'Task to classify into a configured CCR role.' },
+} as const
 
 export interface CcrClientOptions {
   readonly baseUrl: string
   readonly token?: string
   readonly client?: string
   readonly fetch?: typeof globalThis.fetch
+}
+
+interface CcrRequestOptions {
+  method?: string
+  body?: unknown
+  signal?: AbortSignal
+  headers?: Record<string, string>
+  allowStatuses?: readonly number[]
 }
 
 export interface CcrIntegrationSnapshot {
@@ -84,6 +109,18 @@ export class ContinuityHttpError extends Error {
 export function resolveCcrBaseUrl(value = process.env.CCR_BASE_URL): string | undefined {
   const trimmed = value?.trim().replace(/\/+$/, '')
   return trimmed === '' ? undefined : trimmed
+}
+
+export function resolveCcrRequestHeaders(
+  token = process.env.CCR_TOKEN,
+  client = process.env.CCR_CLIENT ?? 'dsh',
+  sessionId = process.env.CCR_SESSION_ID,
+): Record<string, string> {
+  return {
+    ...(token === undefined ? {} : { authorization: `Bearer ${token}` }),
+    'x-cc-switch-client': client,
+    ...(sessionId === undefined ? {} : { 'x-ccr-session-id': sessionId }),
+  }
 }
 
 export class CcrClient {
@@ -159,8 +196,65 @@ export class CcrClient {
     return result.gitState
   }
 
-  private async request(path: string, init: { method?: string; body?: unknown; signal?: AbortSignal }): Promise<unknown> {
+  async getModels(sessionId?: string): Promise<unknown[]> {
+    const result = await this.request('/__ccr/model-control/v1/models', {
+      headers: this.modelControlHeaders(sessionId),
+    }) as { models?: unknown[] }
+    return Array.isArray(result.models) ? result.models : []
+  }
+
+  async switchModel(model: string, reason: string, sessionId?: string): Promise<unknown> {
+    return this.request('/__ccr/model-control/v1/switch', {
+      method: 'POST',
+      headers: this.modelControlHeaders(sessionId),
+      body: { sessionKey: this.sessionKey(sessionId), targetModel: model, reason },
+      allowStatuses: [404],
+    })
+  }
+
+  async getBudget(sessionId?: string): Promise<unknown> {
+    return this.request(`/__ccr/model-control/v1/budget/${encodeURIComponent(this.sessionKey(sessionId))}`, {
+      headers: this.modelControlHeaders(sessionId),
+      allowStatuses: [404],
+    })
+  }
+
+  async confirmBudget(action: string, model: string, targetModel?: string, reason?: string, sessionId?: string): Promise<unknown> {
+    return this.request('/__ccr/model-control/v1/budget-confirm', {
+      method: 'POST',
+      headers: this.modelControlHeaders(sessionId),
+      body: {
+        action,
+        model,
+        sessionKey: this.sessionKey(sessionId),
+        ...(targetModel === undefined ? {} : { targetModel }),
+        ...(reason === undefined ? {} : { reason }),
+      },
+    })
+  }
+
+  async selectRole(taskDescription: string, sessionId?: string): Promise<unknown> {
+    return this.request('/__ccr/orchestra/v1/select-role', {
+      method: 'POST',
+      headers: this.modelControlHeaders(sessionId),
+      body: { sessionKey: this.sessionKey(sessionId), taskDescription },
+    })
+  }
+
+  private sessionKey(sessionId?: string): string {
+    return `${this.options.client ?? 'deepseek-harness'}:${sessionId ?? 'default'}`
+  }
+
+  private modelControlHeaders(sessionId?: string): Record<string, string> {
+    return {
+      'x-cc-switch-client': this.options.client ?? 'deepseek-harness',
+      'x-ccr-session-id': sessionId ?? 'default',
+    }
+  }
+
+  private async request(path: string, init: CcrRequestOptions): Promise<unknown> {
     const headers = new Headers({ accept: 'application/json' })
+    for (const [key, value] of Object.entries(init.headers ?? {})) headers.set(key, value)
     if (init.body !== undefined) headers.set('content-type', 'application/json')
     if (this.options.token) headers.set('authorization', `Bearer ${this.options.token}`)
     const response = await this.requestFetch(`${this.options.baseUrl}${path}`, {
@@ -178,7 +272,7 @@ export class CcrClient {
         payload = text
       }
     }
-    if (!response.ok && response.status !== 409) {
+    if (!response.ok && response.status !== 409 && !init.allowStatuses?.includes(response.status)) {
       if (path.startsWith('/__ccr/continuity/')) {
         throw new ContinuityHttpError(response.status, typeof payload === 'string' ? payload : JSON.stringify(payload))
       }
@@ -193,6 +287,53 @@ export function apply(ctx: Context): void {
   if (baseUrl === undefined) return
   const token = process.env.CCR_TOKEN
   const client = new CcrClient({ baseUrl, ...(token === undefined ? {} : { token }) })
+
+  ctx.tools.register(defineTool({
+    name: 'ccr_switch_model',
+    description: 'Switch the current CCR model. If the model does not exist, returns every available CCR model. A concrete reason is required.',
+    parameters: ccrToolParameters,
+    output: { schema: { type: 'string' }, render: (_args, result) => [{ type: 'text', text: result }] },
+    execute: async (args, execution) => {
+      const response = await new CcrClient({ baseUrl, ...(token === undefined ? {} : { token }), client: 'dsh' }).switchModel(args.model, args.reason, execution.agent?.id)
+      return JSON.stringify(response)
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'ccr_get_budget',
+    description: 'Read the current CCR model budget state for this DSH session.',
+    parameters: {},
+    output: { schema: { type: 'string' }, render: (_args, result) => [{ type: 'text', text: result }] },
+    execute: async (_args, execution) => JSON.stringify(await new CcrClient({ baseUrl, ...(token === undefined ? {} : { token }), client: 'dsh' }).getBudget(execution.agent?.id)),
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'ccr_budget_confirm',
+    description: 'Respond to a CCR budget prompt: continue, switch, or stop.',
+    parameters: ccrBudgetConfirmParameters,
+    output: { schema: { type: 'string' }, render: (_args, result) => [{ type: 'text', text: result }] },
+    execute: async (args, execution) => {
+      const targetModel = typeof args.targetModel === 'string' ? args.targetModel : undefined
+      const reason = typeof args.reason === 'string' ? args.reason : undefined
+      return JSON.stringify(await new CcrClient({ baseUrl, ...(token === undefined ? {} : { token }), client: 'dsh' }).confirmBudget(args.action, args.model, targetModel, reason, execution.agent?.id))
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'ccr_select_role',
+    description: 'Ask enabled CCR orchestra mode to select a configured role for the current task.',
+    parameters: ccrRoleParameters,
+    output: { schema: { type: 'string' }, render: (_args, result) => [{ type: 'text', text: result }] },
+    execute: async (args, execution) => JSON.stringify(await new CcrClient({ baseUrl, ...(token === undefined ? {} : { token }), client: 'dsh' }).selectRole(args.taskDescription, execution.agent?.id)),
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'ccr_list_models',
+    description: 'List all models currently available through CCR.',
+    parameters: {},
+    output: { schema: { type: 'string' }, render: (_args, result) => [{ type: 'text', text: result }] },
+    execute: async (_args, execution) => JSON.stringify(await new CcrClient({ baseUrl, ...(token === undefined ? {} : { token }), client: 'dsh' }).getModels(execution.agent?.id)),
+  }))
 
   registerDeepSeekProvider(ctx, CCR_PROVIDER_ID, {
     providerName: 'CCR Provider',
@@ -214,15 +355,14 @@ export function apply(ctx: Context): void {
         toolUpdate: 'in-history',
       }],
     }),
-    resolveAuth: () => Promise.resolve({
-      headers: token === undefined ? {} : { authorization: `Bearer ${token}` },
-    }),
+    resolveAuth: () => Promise.resolve({ headers: resolveCcrRequestHeaders(token) }),
   })
 
   const threads = new WeakMap<Session, Promise<void>>()
   const queued = new WeakMap<Session, Promise<void>>()
   const continuityBootstrap = new WeakMap<Session, Promise<ProjectCheckpoint | null>>()
   const continuityInjected = new WeakSet<Session>()
+  const lastAssistantText = new WeakMap<Session, string>()
 
   const threadFor = (session: Session): Promise<void> => {
     let thread = threads.get(session)
@@ -268,6 +408,12 @@ export function apply(ctx: Context): void {
         })
       }
     }
+    if (event.type === 'assistant/message') {
+      lastAssistantText.set(session, event.data.message.content
+        .filter(block => block.type === 'text')
+        .map(block => block.text)
+        .join('\n'))
+    }
     if (event.type !== 'user/message' && event.type !== 'assistant/message') return
     const previous = queued.get(session) ?? Promise.resolve()
     const next = previous
@@ -283,15 +429,7 @@ export function apply(ctx: Context): void {
     if (event.type !== 'turn/end') return
     const projectDirectory = session.header.cwd ?? process.cwd()
     const failed = event.data.reason.kind !== 'completed'
-    const assistantMessage = [...session.snapshotEvents()]
-      .reverse()
-      .find(candidate => candidate.type === 'assistant/message')
-    const completed = assistantMessage?.type === 'assistant/message'
-      ? assistantMessage.data.message.content
-        .filter(block => block.type === 'text')
-        .map(block => block.text)
-        .join('\n')
-      : undefined
+    const completed = lastAssistantText.get(session)
     void client.getGitState(projectDirectory)
       .then(gitState => client.createCheckpoint({
         projectDirectory,
@@ -311,6 +449,7 @@ export function apply(ctx: Context): void {
     threads.delete(session)
     queued.delete(session)
     continuityBootstrap.delete(session)
+    lastAssistantText.delete(session)
   })
 }
 

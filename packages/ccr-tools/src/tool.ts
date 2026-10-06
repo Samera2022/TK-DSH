@@ -127,27 +127,31 @@ export const CCR_BUDGET_CONFIRM_TOOL_SCHEMA = {
       type: 'string',
       description: "Required if action is 'switch'. The model to switch to.",
     },
+    reason: {
+      type: 'string',
+      description: "Required if action is 'switch'. Explain why the replacement model is needed.",
+    },
   },
   required: ['action', 'model'],
 } as const
 
 export async function executeCcrBudgetConfirm(
-  args: { action: 'continue' | 'switch' | 'stop'; model: string; targetModel?: string },
+  args: { action: 'continue' | 'switch' | 'stop'; model: string; targetModel?: string; reason?: string },
   config: CcrConfig,
   sessionId?: string,
 ): Promise<{ success: boolean; message: string; error?: string | undefined }> {
   const client = new CcrClient(config, 'dsh', sessionId)
 
   try {
-    if (args.action === 'switch' && !args.targetModel) {
+    if (args.action === 'switch' && (!args.targetModel || !args.reason?.trim())) {
       return {
         success: false,
-        message: "targetModel is required when action is 'switch'",
+        message: "targetModel and reason are required when action is 'switch'",
         error: 'invalid_args',
       }
     }
 
-    const response = await client.respondToBudgetConfirmation(args.action, args.model, args.targetModel)
+    const response = await client.respondToBudgetConfirmation(args.action, args.model, args.targetModel, args.reason)
     return response
   } catch (error) {
     return {

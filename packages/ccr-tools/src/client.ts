@@ -56,10 +56,12 @@ export class CcrClient {
     action: 'continue' | 'switch' | 'stop',
     model?: string,
     targetModel?: string,
+    reason?: string,
   ): Promise<{ success: boolean; message: string }> {
     const body: any = { action, sessionKey: this.getSessionKey() }
     if (model) body.model = model
     if (targetModel) body.targetModel = targetModel
+    if (reason) body.reason = reason
 
     const response = await this.request('/__ccr/model-control/v1/budget-confirm', {
       method: 'POST',

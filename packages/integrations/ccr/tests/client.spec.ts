@@ -4,10 +4,24 @@ import {
   CCR_ROUTER_MANAGED_MODEL_ID,
   CcrClient,
   ContinuityHttpError,
+  inject,
+  resolveCcrRequestHeaders,
   resolveCcrBaseUrl,
 } from '../src/index.ts'
 
 describe('CCR bridge', () => {
+  it('declares every service used during activation', () => {
+    expect(inject).toContain('tools')
+  })
+
+  it('binds provider requests to the DSH CCR session', () => {
+    expect(resolveCcrRequestHeaders('secret', 'dsh', 'session-1')).toEqual({
+      authorization: 'Bearer secret',
+      'x-cc-switch-client': 'dsh',
+      'x-ccr-session-id': 'session-1',
+    })
+  })
+
   it('exposes one router-managed provider slot', () => {
     expect(CCR_PROVIDER_ID).toBe('ccr')
     expect(CCR_ROUTER_MANAGED_MODEL_ID).toBe('router-managed')
