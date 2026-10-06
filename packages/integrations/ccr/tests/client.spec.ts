@@ -3,8 +3,8 @@ import {
   CCR_PROVIDER_ID,
   CCR_ROUTER_MANAGED_MODEL_ID,
   CcrClient,
-  ContinuityHttpError,
   InfraHistoryClient,
+  InfraContinuityClient,
   inject,
   resolveInfraBaseUrl,
   resolveCcrRequestHeaders,
@@ -73,50 +73,33 @@ describe('CCR bridge', () => {
     expect(new Headers(fetch.mock.calls[0]?.[1]?.headers).get('authorization')).toBe('Bearer secret')
   })
 
-  it('creates and reads continuity checkpoints through the CCR bridge', async () => {
+  it('creates and reads continuity checkpoints through Infra', async () => {
     const fetch = vi.fn<typeof globalThis.fetch>()
       .mockResolvedValueOnce(new Response(JSON.stringify({
         checkpoint: {
-          id: 'chk_1',
-          projectDirectory: '/tmp/project',
+          checkpoint_id: 'chk_1', project_directory: '/tmp/project',
           client: 'deepseek-harness',
-          gitBranch: 'main',
-          gitHeadSha: 'abc',
-          gitDirty: false,
+          git_branch: 'main', git_head_sha: 'abc', git_dirty: false,
           objective: null,
           completed: [],
           blockers: [],
-          nextSteps: [],
-          modifiedFiles: [],
-          verificationStatus: 'passed',
-          createdAt: 1,
-          updatedAt: 2,
+          next_steps: [], modified_files: [], verification_status: 'passed', created_at: '2026-10-06T00:00:00Z',
         },
       }), { status: 201 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        gitState: { branch: 'main', headSha: 'abc', dirty: false },
-      }), { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ checkpoint: null }), { status: 200 }))
-    const client = new CcrClient({ baseUrl: 'http://ccr', token: 'secret', fetch })
-    await expect(client.createCheckpoint({ projectDirectory: '/tmp/project' })).resolves.toMatchObject({
+    const client = new InfraContinuityClient({ baseUrl: 'http://infra', projectId: 'prj-1', fetch })
+    await expect(client.createCheckpoint({ projectId: 'prj-1', sessionId: 'ses-1', projectDirectory: '/tmp/project' })).resolves.toMatchObject({
       id: 'chk_1',
     })
-    await expect(client.getGitState('/tmp/project')).resolves.toEqual({
-      branch: 'main',
-      headSha: 'abc',
-      dirty: false,
-    })
-    await expect(client.getLatestCheckpoint('/tmp/project', 'main')).resolves.toBeNull()
-    expect(fetch.mock.calls[0]?.[0]).toBe('http://ccr/__ccr/continuity/v1/checkpoints')
+    await expect(client.getLatestCheckpoint('main')).resolves.toBeNull()
+    expect(fetch.mock.calls[0]?.[0]).toBe('http://infra/continuity/checkpoints')
   })
 
-  it('reports continuity HTTP failures with response details', async () => {
-    const client = new CcrClient({
-      baseUrl: 'http://ccr',
+  it('reports Infra continuity HTTP failures with response details', async () => {
+    const client = new InfraContinuityClient({
+      baseUrl: 'http://infra', projectId: 'prj-1',
       fetch: async () => new Response('offline', { status: 503 }),
     })
-    await expect(client.getGitState('/tmp/project')).rejects.toEqual(
-      new ContinuityHttpError(503, 'offline'),
-    )
+    await expect(client.getLatestCheckpoint()).rejects.toThrow('Infra continuity request failed (503): offline')
   })
 })

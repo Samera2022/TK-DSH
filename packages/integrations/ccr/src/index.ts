@@ -79,14 +79,9 @@ export interface ProjectCheckpoint {
   readonly updatedAt: number
 }
 
-export interface GitState {
-  readonly branch: string | null
-  readonly headSha: string | null
-  readonly dirty: boolean
-}
-
 export interface CreateCheckpointInput {
-  readonly id?: string
+  readonly projectId: string
+  readonly sessionId: string
   readonly projectDirectory: string
   readonly client?: string
   readonly gitBranch?: string | null
@@ -98,18 +93,6 @@ export interface CreateCheckpointInput {
   readonly nextSteps?: readonly string[]
   readonly modifiedFiles?: readonly string[]
   readonly verificationStatus?: 'passed' | 'pending' | 'failed' | null
-}
-
-export class ContinuityHttpError extends Error {
-  readonly status: number
-  readonly body: string
-
-  constructor(status: number, body: string) {
-    super(`CCR continuity request failed with status ${String(status)}`)
-    this.name = 'ContinuityHttpError'
-    this.status = status
-    this.body = body
-  }
 }
 
 export function resolveCcrBaseUrl(value = process.env.CCR_BASE_URL): string | undefined {
@@ -150,6 +133,49 @@ export class InfraHistoryClient {
   }
 }
 
+export class InfraContinuityClient {
+  private readonly requestFetch: typeof globalThis.fetch
+
+  constructor(private readonly options: InfraHistoryClientOptions) {
+    this.requestFetch = options.fetch ?? globalThis.fetch
+  }
+
+  async createCheckpoint(input: CreateCheckpointInput, signal?: AbortSignal): Promise<ProjectCheckpoint> {
+    const payload = await this.request('/continuity/checkpoints', {
+      method: 'POST',
+      body: {
+        project_id: input.projectId, session_id: input.sessionId, project_directory: input.projectDirectory,
+        client: input.client ?? 'deepseek-harness', git_branch: input.gitBranch ?? null,
+        git_head_sha: input.gitHeadSha ?? null, git_dirty: input.gitDirty ?? false,
+        objective: input.objective ?? null, completed: input.completed ?? [], blockers: input.blockers ?? [],
+        next_steps: input.nextSteps ?? [], modified_files: input.modifiedFiles ?? [],
+        verification_status: input.verificationStatus ?? null, created_at: new Date().toISOString(),
+      },
+      ...(signal === undefined ? {} : { signal }),
+    }) as { checkpoint: Record<string, unknown> }
+    return checkpointFromWire(payload.checkpoint)
+  }
+
+  async getLatestCheckpoint(gitBranch?: string, signal?: AbortSignal): Promise<ProjectCheckpoint | null> {
+    const params = new URLSearchParams({ project_id: this.options.projectId })
+    if (gitBranch) params.set('git_branch', gitBranch)
+    const payload = await this.request(`/continuity/checkpoints/latest?${params.toString()}`,
+      signal === undefined ? {} : { signal }) as { checkpoint: Record<string, unknown> | null }
+    return payload.checkpoint === null ? null : checkpointFromWire(payload.checkpoint)
+  }
+
+  private async request(path: string, init: CcrRequestOptions): Promise<unknown> {
+    const response = await this.requestFetch(`${this.options.baseUrl}${path}`, {
+      method: init.method ?? 'GET', headers: { accept: 'application/json', 'content-type': 'application/json' },
+      ...(init.signal === undefined ? {} : { signal: init.signal }),
+      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+    })
+    const text = await response.text()
+    if (!response.ok) throw new Error(`Infra continuity request failed (${String(response.status)}): ${text}`)
+    return text === '' ? {} : JSON.parse(text)
+  }
+}
+
 export function resolveCcrRequestHeaders(
   token = process.env.CCR_TOKEN,
   client = process.env.CCR_CLIENT ?? 'dsh',
@@ -175,46 +201,6 @@ export class CcrClient {
       skills: Array.isArray(result.skills) ? result.skills.filter(isRecord) : [],
       mcpServers: Array.isArray(result.mcpServers) ? result.mcpServers.filter(isRecord) : [],
     }
-  }
-
-  async createCheckpoint(input: CreateCheckpointInput, signal?: AbortSignal): Promise<ProjectCheckpoint> {
-    const result = await this.request('/__ccr/continuity/v1/checkpoints', {
-      method: 'POST',
-      body: {
-        ...input,
-        client: input.client ?? this.options.client ?? 'deepseek-harness',
-        gitBranch: input.gitBranch ?? null,
-        gitHeadSha: input.gitHeadSha ?? null,
-        gitDirty: input.gitDirty ?? false,
-        objective: input.objective ?? null,
-        completed: input.completed ?? [],
-        blockers: input.blockers ?? [],
-        nextSteps: input.nextSteps ?? [],
-        modifiedFiles: input.modifiedFiles ?? [],
-        verificationStatus: input.verificationStatus ?? null,
-      },
-      ...(signal === undefined ? {} : { signal }),
-    }) as { checkpoint: ProjectCheckpoint }
-    return result.checkpoint
-  }
-
-  async getLatestCheckpoint(projectDirectory: string, gitBranch?: string, signal?: AbortSignal): Promise<ProjectCheckpoint | null> {
-    const params = new URLSearchParams({ projectDirectory })
-    if (gitBranch) params.set('gitBranch', gitBranch)
-    const result = await this.request(
-      `/__ccr/continuity/v1/checkpoints/latest?${params.toString()}`,
-      signal === undefined ? {} : { signal },
-    ) as { checkpoint: ProjectCheckpoint | null }
-    return result.checkpoint
-  }
-
-  async getGitState(projectDirectory: string, signal?: AbortSignal): Promise<GitState> {
-    const params = new URLSearchParams({ projectDirectory })
-    const result = await this.request(
-      `/__ccr/continuity/v1/git-state?${params.toString()}`,
-      signal === undefined ? {} : { signal },
-    ) as { gitState: GitState }
-    return result.gitState
   }
 
   async getModels(sessionId?: string): Promise<unknown[]> {
@@ -294,9 +280,6 @@ export class CcrClient {
       }
     }
     if (!response.ok && response.status !== 409 && !init.allowStatuses?.includes(response.status)) {
-      if (path.startsWith('/__ccr/continuity/')) {
-        throw new ContinuityHttpError(response.status, typeof payload === 'string' ? payload : JSON.stringify(payload))
-      }
       throw new Error(`CCR request failed (${response.status}): ${JSON.stringify(payload)}`)
     }
     return payload
@@ -307,12 +290,14 @@ export function apply(ctx: Context): void {
   const baseUrl = resolveCcrBaseUrl()
   if (baseUrl === undefined) return
   const token = process.env.CCR_TOKEN
-  const client = new CcrClient({ baseUrl, ...(token === undefined ? {} : { token }) })
   const infraBaseUrl = resolveInfraBaseUrl()
   const projectId = process.env.MRLC_PROJECT_ID
   const historyClient = infraBaseUrl === undefined || projectId === undefined
     ? undefined
     : new InfraHistoryClient({ baseUrl: infraBaseUrl, projectId })
+  const continuityClient = infraBaseUrl === undefined || projectId === undefined
+    ? undefined
+    : new InfraContinuityClient({ baseUrl: infraBaseUrl, projectId })
 
   ctx.tools.register(defineTool({
     name: 'ccr_switch_model',
@@ -390,12 +375,11 @@ export function apply(ctx: Context): void {
   const lastAssistantText = new WeakMap<Session, string>()
 
   ctx.on('session/created', (session) => {
-    const projectDirectory = session.header.cwd ?? process.cwd()
-    const bootstrap = client.getGitState(projectDirectory)
-      .then(gitState => client.getLatestCheckpoint(projectDirectory, gitState.branch ?? undefined))
+    if (continuityClient === undefined) return
+    const bootstrap = continuityClient.getLatestCheckpoint()
     continuityBootstrap.set(session, bootstrap)
     void bootstrap.catch((error: unknown) => {
-      ctx.logger.warn(`CCR continuity bootstrap failed: ${String(error)}`)
+      ctx.logger.warn(`Infra continuity bootstrap failed: ${String(error)}`)
     })
   })
 
@@ -419,7 +403,7 @@ export function apply(ctx: Context): void {
               }), { surfaceOp: 'append' })
             })
             .catch((error: unknown) => {
-              ctx.logger.warn(`CCR continuity injection failed: ${String(error)}`)
+              ctx.logger.warn(`Infra continuity injection failed: ${String(error)}`)
             })
         })
       }
@@ -443,22 +427,22 @@ export function apply(ctx: Context): void {
   })
   ctx.on('session/event', (session, event) => {
     if (event.type !== 'turn/end') return
+    if (continuityClient === undefined || projectId === undefined) return
     const projectDirectory = session.header.cwd ?? process.cwd()
     const failed = event.data.reason.kind !== 'completed'
     const completed = lastAssistantText.get(session)
-    void client.getGitState(projectDirectory)
-      .then(gitState => client.createCheckpoint({
-        projectDirectory,
-        client: 'deepseek-harness',
-        gitBranch: gitState.branch,
-        gitHeadSha: gitState.headSha,
-        gitDirty: gitState.dirty,
-        completed: failed || completed === undefined ? [] : [completed.slice(0, 8_000)],
-        blockers: failed ? ['The turn failed or was interrupted.'] : [],
-        verificationStatus: failed ? 'failed' : 'passed',
-      }))
+    void continuityClient.createCheckpoint({
+      projectId,
+      sessionId: session.header.id,
+      projectDirectory,
+      client: 'deepseek-harness',
+      gitBranch: null, gitHeadSha: null, gitDirty: false,
+      completed: failed || completed === undefined ? [] : [completed.slice(0, 8_000)],
+      blockers: failed ? ['The turn failed or was interrupted.'] : [],
+      verificationStatus: failed ? 'failed' : 'passed',
+    })
       .catch((error: unknown) => {
-        ctx.logger.warn(`CCR continuity checkpoint save failed: ${String(error)}`)
+        ctx.logger.warn(`Infra continuity checkpoint save failed: ${String(error)}`)
       })
   })
   ctx.on('session/disposed', (session) => {
@@ -466,6 +450,25 @@ export function apply(ctx: Context): void {
     continuityBootstrap.delete(session)
     lastAssistantText.delete(session)
   })
+}
+
+function checkpointFromWire(value: Record<string, unknown>): ProjectCheckpoint {
+  const nullableString = (field: unknown): string | null => typeof field === 'string' ? field : null
+  const verificationStatus = value.verification_status
+  return {
+    id: String(value.checkpoint_id), projectDirectory: String(value.project_directory),
+    client: String(value.client), gitBranch: nullableString(value.git_branch),
+    gitHeadSha: nullableString(value.git_head_sha), gitDirty: Boolean(value.git_dirty),
+    objective: nullableString(value.objective),
+    completed: Array.isArray(value.completed) ? value.completed.map(String) : [],
+    blockers: Array.isArray(value.blockers) ? value.blockers.map(String) : [],
+    nextSteps: Array.isArray(value.next_steps) ? value.next_steps.map(String) : [],
+    modifiedFiles: Array.isArray(value.modified_files) ? value.modified_files.map(String) : [],
+    verificationStatus: verificationStatus === 'passed' || verificationStatus === 'pending' || verificationStatus === 'failed'
+      ? verificationStatus
+      : null,
+    createdAt: Date.parse(String(value.created_at)), updatedAt: Date.parse(String(value.created_at)),
+  }
 }
 
 function renderCheckpoint(checkpoint: ProjectCheckpoint): string {
