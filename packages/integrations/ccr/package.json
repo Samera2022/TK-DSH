@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-ccr",
-  "description": "CCR-managed model provider, history, and integrations bridge for the DeepSeek Harness",
+  "description": "CCR model and integrations bridge with MRLC Infra-backed history for the DeepSeek Harness",
   "version": "0.1.7-rc.2",
   "type": "module",
   "main": "lib/index.js",

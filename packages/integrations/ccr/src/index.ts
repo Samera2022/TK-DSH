@@ -1,4 +1,4 @@
-/** Optional bridge to the CCR project-history and integrations services. */
+/** CCR model/integration bridge with MRLC Infra-backed formal history. */
 import type { Context } from '@deepseek-ai/cordis'
 import { resolveAdapterOptions, registerDeepSeekProvider } from '@deepseek-ai/dsh-llm-deepseek'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -40,6 +40,12 @@ export interface CcrClientOptions {
   readonly baseUrl: string
   readonly token?: string
   readonly client?: string
+  readonly fetch?: typeof globalThis.fetch
+}
+
+export interface InfraHistoryClientOptions {
+  readonly baseUrl: string
+  readonly projectId: string
   readonly fetch?: typeof globalThis.fetch
 }
 
@@ -111,6 +117,39 @@ export function resolveCcrBaseUrl(value = process.env.CCR_BASE_URL): string | un
   return trimmed === '' ? undefined : trimmed
 }
 
+export function resolveInfraBaseUrl(value = process.env.MRLC_INFRA_BASE_URL): string | undefined {
+  const trimmed = value?.trim().replace(/\/+$/, '')
+  return trimmed === '' ? undefined : trimmed
+}
+
+export class InfraHistoryClient {
+  private readonly requestFetch: typeof globalThis.fetch
+
+  constructor(private readonly options: InfraHistoryClientOptions) {
+    this.requestFetch = options.fetch ?? globalThis.fetch
+  }
+
+  async appendMessage(sessionId: string, event: SessionEvent, signal?: AbortSignal): Promise<void> {
+    if (event.type !== 'user/message' && event.type !== 'assistant/message') return
+    const message = event.type === 'user/message' ? event.data : event.data.message
+    const response = await this.requestFetch(`${this.options.baseUrl}/history`, {
+      method: 'POST',
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        project_id: this.options.projectId,
+        session_id: sessionId,
+        actor: message.role,
+        content: JSON.stringify(message.content),
+        occurred_at: new Date().toISOString(),
+      }),
+      ...(signal === undefined ? {} : { signal }),
+    })
+    if (!response.ok) {
+      throw new Error(`Infra history request failed (${String(response.status)}): ${await response.text()}`)
+    }
+  }
+}
+
 export function resolveCcrRequestHeaders(
   token = process.env.CCR_TOKEN,
   client = process.env.CCR_CLIENT ?? 'dsh',
@@ -128,24 +167,6 @@ export class CcrClient {
 
   constructor(private readonly options: CcrClientOptions) {
     this.requestFetch = options.fetch ?? globalThis.fetch
-  }
-
-  async createThread(projectDirectory: string, id: string, signal?: AbortSignal): Promise<void> {
-    await this.request('/__ccr/history/v1/threads', {
-      method: 'POST',
-      body: { id, client: this.options.client ?? 'deepseek-harness', projectDirectory },
-      ...(signal === undefined ? {} : { signal }),
-    })
-  }
-
-  async appendMessage(threadId: string, event: SessionEvent, signal?: AbortSignal): Promise<void> {
-    if (event.type !== 'user/message' && event.type !== 'assistant/message') return
-    const message = event.type === 'user/message' ? event.data : event.data.message
-    await this.request(`/__ccr/history/v1/threads/${encodeURIComponent(threadId)}/messages`, {
-      method: 'POST',
-      body: { id: `seq_${String(event.seq)}`, role: message.role, content: message.content, source: event.type },
-      ...(signal === undefined ? {} : { signal }),
-    })
   }
 
   async getIntegrations(signal?: AbortSignal): Promise<CcrIntegrationSnapshot> {
@@ -287,6 +308,11 @@ export function apply(ctx: Context): void {
   if (baseUrl === undefined) return
   const token = process.env.CCR_TOKEN
   const client = new CcrClient({ baseUrl, ...(token === undefined ? {} : { token }) })
+  const infraBaseUrl = resolveInfraBaseUrl()
+  const projectId = process.env.MRLC_PROJECT_ID
+  const historyClient = infraBaseUrl === undefined || projectId === undefined
+    ? undefined
+    : new InfraHistoryClient({ baseUrl: infraBaseUrl, projectId })
 
   ctx.tools.register(defineTool({
     name: 'ccr_switch_model',
@@ -358,20 +384,10 @@ export function apply(ctx: Context): void {
     resolveAuth: () => Promise.resolve({ headers: resolveCcrRequestHeaders(token) }),
   })
 
-  const threads = new WeakMap<Session, Promise<void>>()
   const queued = new WeakMap<Session, Promise<void>>()
   const continuityBootstrap = new WeakMap<Session, Promise<ProjectCheckpoint | null>>()
   const continuityInjected = new WeakSet<Session>()
   const lastAssistantText = new WeakMap<Session, string>()
-
-  const threadFor = (session: Session): Promise<void> => {
-    let thread = threads.get(session)
-    if (thread === undefined) {
-      thread = client.createThread(session.header.cwd ?? process.cwd(), session.header.id)
-      threads.set(session, thread)
-    }
-    return thread
-  }
 
   ctx.on('session/created', (session) => {
     const projectDirectory = session.header.cwd ?? process.cwd()
@@ -415,14 +431,14 @@ export function apply(ctx: Context): void {
         .join('\n'))
     }
     if (event.type !== 'user/message' && event.type !== 'assistant/message') return
+    if (historyClient === undefined) return
     const previous = queued.get(session) ?? Promise.resolve()
     const next = previous
       .catch(() => undefined)
-      .then(() => threadFor(session))
-      .then(() => client.appendMessage(session.header.id, event))
+      .then(() => historyClient.appendMessage(session.header.id, event))
     queued.set(session, next)
     void next.catch((error: unknown) => {
-      ctx.logger.warn(`CCR history sync failed: ${String(error)}`)
+      ctx.logger.warn(`Infra history sync failed: ${String(error)}`)
     })
   })
   ctx.on('session/event', (session, event) => {
@@ -446,7 +462,6 @@ export function apply(ctx: Context): void {
       })
   })
   ctx.on('session/disposed', (session) => {
-    threads.delete(session)
     queued.delete(session)
     continuityBootstrap.delete(session)
     lastAssistantText.delete(session)
