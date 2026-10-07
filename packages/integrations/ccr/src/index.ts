@@ -100,6 +100,14 @@ export function resolveCcrBaseUrl(value = process.env.CCR_BASE_URL): string | un
   return trimmed === '' ? undefined : trimmed
 }
 
+export type CcrLlmAdapter = 'messages' | 'pi-ai'
+
+export function resolveCcrLlmAdapter(value = process.env.DSH_CCR_LLM_ADAPTER): CcrLlmAdapter {
+  const normalized = value?.trim() || 'messages'
+  if (normalized === 'messages' || normalized === 'pi-ai') return normalized
+  throw new Error(`unsupported DSH CCR LLM adapter: ${normalized}`)
+}
+
 export function resolveInfraBaseUrl(value = process.env.MRLC_INFRA_BASE_URL): string | undefined {
   const trimmed = value?.trim().replace(/\/+$/, '')
   return trimmed === '' ? undefined : trimmed
@@ -289,6 +297,7 @@ export class CcrClient {
 export function apply(ctx: Context): void {
   const baseUrl = resolveCcrBaseUrl()
   if (baseUrl === undefined) return
+  const llmAdapter = resolveCcrLlmAdapter()
   const token = process.env.CCR_TOKEN
   const infraBaseUrl = resolveInfraBaseUrl()
   const projectId = process.env.MRLC_PROJECT_ID
@@ -346,28 +355,30 @@ export function apply(ctx: Context): void {
     execute: async (_args, execution) => JSON.stringify(await new CcrClient({ baseUrl, ...(token === undefined ? {} : { token }), client: 'dsh' }).getModels(execution.agent?.id)),
   }))
 
-  registerDeepSeekProvider(ctx, CCR_PROVIDER_ID, {
-    providerName: 'CCR Provider',
-    discoverModels: provider => Promise.resolve([{
-      provider,
-      id: CCR_ROUTER_MANAGED_MODEL_ID,
-      name: 'Router managed',
-      description: 'CCR selects the target provider and model for every request.',
-      inputModalities: ['text', 'image'],
-    }]),
-    options: () => resolveAdapterOptions({
-      baseURL: baseUrl,
-      models: [{
+  if (llmAdapter === 'messages') {
+    registerDeepSeekProvider(ctx, CCR_PROVIDER_ID, {
+      providerName: 'CCR Provider',
+      discoverModels: provider => Promise.resolve([{
+        provider,
         id: CCR_ROUTER_MANAGED_MODEL_ID,
         name: 'Router managed',
         description: 'CCR selects the target provider and model for every request.',
         inputModalities: ['text', 'image'],
-        systemPromptUpdate: 'in-history',
-        toolUpdate: 'in-history',
-      }],
-    }),
-    resolveAuth: () => Promise.resolve({ headers: resolveCcrRequestHeaders(token) }),
-  })
+      }]),
+      options: () => resolveAdapterOptions({
+        baseURL: baseUrl,
+        models: [{
+          id: CCR_ROUTER_MANAGED_MODEL_ID,
+          name: 'Router managed',
+          description: 'CCR selects the target provider and model for every request.',
+          inputModalities: ['text', 'image'],
+          systemPromptUpdate: 'in-history',
+          toolUpdate: 'in-history',
+        }],
+      }),
+      resolveAuth: () => Promise.resolve({ headers: resolveCcrRequestHeaders(token) }),
+    })
+  }
 
   const queued = new WeakMap<Session, Promise<void>>()
   const continuityBootstrap = new WeakMap<Session, Promise<ProjectCheckpoint | null>>()

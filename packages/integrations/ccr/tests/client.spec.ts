@@ -9,6 +9,7 @@ import {
   resolveInfraBaseUrl,
   resolveCcrRequestHeaders,
   resolveCcrBaseUrl,
+  resolveCcrLlmAdapter,
 } from '../src/index.ts'
 
 describe('CCR bridge', () => {
@@ -32,6 +33,12 @@ describe('CCR bridge', () => {
   it('normalizes the configured base URL', () => {
     expect(resolveCcrBaseUrl(' http://127.0.0.1:3456/// ')).toBe('http://127.0.0.1:3456')
     expect(resolveCcrBaseUrl('  ')).toBeUndefined()
+  })
+
+  it('selects the protocol-compatible LLM adapter explicitly', () => {
+    expect(resolveCcrLlmAdapter(undefined)).toBe('messages')
+    expect(resolveCcrLlmAdapter(' pi-ai ')).toBe('pi-ai')
+    expect(() => resolveCcrLlmAdapter('other')).toThrow('unsupported DSH CCR LLM adapter')
   })
 
   it('writes session messages to Infra instead of CCR history', async () => {
